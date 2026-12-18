@@ -10,7 +10,6 @@ const app = express();
 app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '1mb' }));
 
-// Nếu có biến môi trường YOUTUBE_COOKIES trên Render thì ghi ra file tạm
 const COOKIES_PATH = path.join(os.tmpdir(), 'yt_cookies.txt');
 function getCookieArgs() {
   const raw = process.env.YOUTUBE_COOKIES;
@@ -30,7 +29,7 @@ function runYtDlp(args) {
     proc.stderr.on('data', (d) => (stderr += d.toString()));
     proc.on('close', (code) => {
       if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(stderr || `yt-dlp exit ${code}`));
+      else reject(new Error((stderr || stdout || `yt-dlp exit ${code}`).slice(-600)));
     });
   });
 }
@@ -54,18 +53,16 @@ app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'seven-mp3-server' });
 });
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'seven-mp3-server', hasCookies: Boolean(process.env.YOUTUBE_COOKIES && process.env.YOUTUBE_COOKIES.trim().length > 20) });
+});
+
 app.post('/api/analyze', async (req, res) => {
   const url = (req.body?.url || '').trim();
   if (!url) return res.status(400).json({ error: 'Thiếu đường dẫn video.' });
 
   try {
-    const args = [
-      '--dump-json',
-      '--no-playlist',
-      '--no-warnings',
-      ...getCookieArgs(),
-      url,
-    ];
+    const args = ['--dump-json', '--no-playlist', '--no-warnings', ...getCookieArgs(), url];
     const { stdout } = await runYtDlp(args);
     const info = JSON.parse(stdout);
     const dur = info.duration || 0;
@@ -93,12 +90,11 @@ app.post('/api/analyze', async (req, res) => {
     });
   } catch (err) {
     return res.status(500).json({
-      error: 'Không lấy được thông tin video. Kiểm tra link công khai hoặc biến YOUTUBE_COOKIES.',
+      error: `Không lấy được thông tin video: ${err.message}`,
     });
   }
 });
 
-// Bộ nhớ tạm giữ file trong 10 phút để tải về
 const filesMap = new Map();
 
 app.post('/api/convert', async (req, res) => {
@@ -113,39 +109,22 @@ app.post('/api/convert', async (req, res) => {
   const outTpl = path.join(os.tmpdir(), `${id}.%(ext)s`);
 
   try {
-    let args;
-    if (format === 'mp3') {
-      args = [
-        '--no-playlist',
-        '-x',
-        '--audio-format', 'mp3',
-        '--audio-quality', `${quality}K`,
-        '-o', outTpl,
-        ...getCookieArgs(),
-        url,
-      ];
-    } else {
-      args = [
-        '--no-playlist',
-        '-f', `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${quality}][ext=mp4]/best`,
-        '--merge-output-format', 'mp4',
-        '-o', outTpl,
-        ...getCookieArgs(),
-        url,
-      ];
-    }
+    const args = format === 'mp3'
+      ? ['--no-playlist', '-x', '--audio-format', 'mp3', '--audio-quality', `${quality}K`, '-o', outTpl, ...getCookieArgs(), url]
+      : ['--no-playlist', '-f', `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${quality}][ext=mp4]/best`, '--merge-output-format', 'mp4', '-o', outTpl, ...getCookieArgs(), url];
 
     await runYtDlp(args);
 
     const ext = format === 'mp3' ? 'mp3' : 'mp4';
-    const filePath = path.join(os.tmpdir(), `${id}.${ext}`);
-    if (!fs.existsSync(filePath)) {
-      throw new Error('Không tìm thấy file sau khi chuyển đổi.');
-    }
+    const matches = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(`${id}.`) && !f.endsWith('.part'));
+    const found = matches.find((f) => f.endsWith(`.${ext}`)) || matches[0];
+    if (!found) throw new Error('Không tìm thấy file sau khi chuyển đổi.');
 
+    const filePath = path.join(os.tmpdir(), found);
+    const actualExt = path.extname(found).replace(/^\./, '') || ext;
     const stat = fs.statSync(filePath);
-    const filename = `${title}.${ext}`;
-    filesMap.set(id, { filePath, filename, mime: format === 'mp3' ? 'audio/mpeg' : 'video/mp4' });
+    const filename = `${title}.${actualExt}`;
+    filesMap.set(id, { filePath, filename, mime: actualExt === 'mp3' ? 'audio/mpeg' : 'video/mp4' });
 
     setTimeout(() => {
       const item = filesMap.get(id);
@@ -155,23 +134,17 @@ app.post('/api/convert', async (req, res) => {
       }
     }, 10 * 60 * 1000);
 
-    return res.json({
-      filename,
-      sizeBytes: stat.size,
-      downloadUrl: `/api/download/${id}`,
-    });
+    return res.json({ filename, sizeBytes: stat.size, downloadUrl: `/api/download/${id}` });
   } catch (err) {
     return res.status(500).json({
-      error: 'Chuyển đổi thất bại. Nếu là link YouTube, hãy đảm bảo đã gắn biến môi trường YOUTUBE_COOKIES trên Render.',
+      error: `Chuyển đổi thất bại: ${err.message}`,
     });
   }
 });
 
 app.get('/api/download/:id', (req, res) => {
   const item = filesMap.get(req.params.id);
-  if (!item || !fs.existsSync(item.filePath)) {
-    return res.status(404).send('File đã hết hạn hoặc không tồn tại.');
-  }
+  if (!item || !fs.existsSync(item.filePath)) return res.status(404).send('File đã hết hạn hoặc không tồn tại.');
   res.setHeader('Content-Type', item.mime);
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(item.filename)}`);
   fs.createReadStream(item.filePath).pipe(res);
